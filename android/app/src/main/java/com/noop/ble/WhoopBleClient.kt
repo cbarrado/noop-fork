@@ -39,9 +39,11 @@ import com.noop.protocol.Reassembler
 import com.noop.protocol.Streams
 import com.noop.protocol.Whoop5Config
 import com.noop.protocol.extractStreams
+import com.noop.analytics.ActivityDetector
 import com.noop.analytics.IntelligenceEngine
 import com.noop.analytics.UserProfile
 import com.noop.ingest.HealthConnectWriter
+import com.noop.ui.InactivityPrefs
 import com.noop.ui.NoopPrefs
 import com.noop.ui.ProfileStore
 import kotlinx.coroutines.CoroutineScope
@@ -356,6 +358,9 @@ class WhoopBleClient(
         // MARK: Historical-offload timers (ported from BLEManager.swift, same constants).
         /** Periodic re-offload of the type-47 store while connected+bonded. 900s = 15 min (matches WHOOP). */
         private const val BACKFILL_INTERVAL_MS = 900_000L
+        /** How far back the inactivity check reads gravity on each offload completion (4 h comfortably
+         *  spans the threshold + re-nudge cadence and a separating Active break for bout continuity). */
+        private const val INACTIVITY_LOOKBACK_S = 4 * 3600L
         /**
          * Idle watchdog: if no genuine offload frame arrives for this long mid-session, end the
          * session (the durable strap_trim cursor means the next session resumes where we left off).
@@ -1174,6 +1179,59 @@ class WhoopBleClient(
         val n = loops.coerceIn(0, 255)
         send(CommandNumber.RUN_HAPTICS_PATTERN, byteArrayOf(2, n.toByte(), 0, 0, 0))
         log("Buzz: patternId=2 loops=$n")
+    }
+
+    /**
+     * Inactivity reminder: on each natural offload completion, run the sedentary detector over the
+     * freshly-arrived gravity window and buzz the wrist if the user has been seated too long. NO
+     * offload-timer change — a read-only hook on an event that already happens, so the nudge lags the
+     * stillness by the offload cadence (~7-15 min). Best-effort.
+     *
+     * De-dup is data-driven and restart-safe (persisted in [InactivityPrefs]): it only acts when this
+     * offload advanced the newest gravity timestamp (a replayed / no-new-rows sync can't re-buzz), only
+     * for a bout whose end is still current, only through [InactivityPrefs.mayBuzzInactivity] (master /
+     * quiet hours / worn / active-hours-by-bout-end-time), and either re-nudges a continuing bout on the
+     * user's cadence or alerts a distinct new bout separated by movement.
+     */
+    private fun maybeBuzzInactivity() {
+        if (!InactivityPrefs.enabled(context)) return
+        ioScope.launch {
+            try {
+                val nowSec = System.currentTimeMillis() / 1000L
+                val from = nowSec - INACTIVITY_LOOKBACK_S
+                val grav = repository.gravitySamples(deviceId, from, nowSec)
+                val newestGravityTs = grav.maxOfOrNull { it.ts } ?: return@launch
+
+                // Only act when this offload brought new gravity (a replayed / no-new-rows sync can't fire).
+                val lastProcessed = InactivityPrefs.getLong(context, InactivityPrefs.LAST_PROCESSED_GRAVITY_TS, 0L)
+                if (newestGravityTs <= lastProcessed) return@launch
+                InactivityPrefs.setLong(context, InactivityPrefs.LAST_PROCESSED_GRAVITY_TS, newestGravityTs)
+
+                val threshold = InactivityPrefs.thresholdMinutes(context)
+                val bout = ActivityDetector.detectSedentaryBouts(grav, minMinutes = threshold)
+                    .maxByOrNull { it.end } ?: return@launch
+                // The bout must be current — its end near the newest sample (the user is still seated).
+                if (newestGravityTs - bout.end > ActivityDetector.maxGapS) return@launch
+                if (!InactivityPrefs.mayBuzzInactivity(context, _state.value.worn, bout.end)) return@launch
+
+                val lastBuzzAt = InactivityPrefs.getLong(context, InactivityPrefs.LAST_BUZZ_AT, 0L)
+                val lastBuzzedEnd = InactivityPrefs.getLong(context, InactivityPrefs.LAST_BUZZED_BOUT_END, 0L)
+                val reNudgeS = InactivityPrefs.reNudgeMinutes(context) * 60L
+                // Continues the last buzzed bout → re-nudge on cadence; a distinct new bout (which starts
+                // after the last buzzed bout's end, separated by movement) alerts on its own crossing.
+                val continues = bout.start <= lastBuzzedEnd
+                val shouldBuzz = lastBuzzAt == 0L || !continues || nowSec - lastBuzzAt >= reNudgeS
+                if (!shouldBuzz) return@launch
+
+                handler.post { buzz(InactivityPrefs.buzzLoops(context)) }
+                InactivityPrefs.setLong(context, InactivityPrefs.LAST_BUZZ_AT, nowSec)
+                InactivityPrefs.setLong(context, InactivityPrefs.LAST_BUZZED_BOUT_START, bout.start)
+                InactivityPrefs.setLong(context, InactivityPrefs.LAST_BUZZED_BOUT_END, bout.end)
+                log("Inactivity: nudged after a ${(bout.durationS / 60).toInt()}-min sedentary stretch.")
+            } catch (t: Throwable) {
+                log("Inactivity: check failed (${t.message})")
+            }
+        }
     }
 
     /**
@@ -2746,6 +2804,9 @@ class WhoopBleClient(
         backfillFrameQueue.clear()
         closeWhoop5BackfillCapture(flushSummary = true)
         log("Backfill: session ended — reason=$reason")
+        // Inactivity reminder: read-only hook on the natural offload completion (model B, no cadence
+        // change). Only on a true HISTORY_COMPLETE — a timeout/disconnect didn't bring a fresh window.
+        if (reason == "HISTORY_COMPLETE") maybeBuzzInactivity()
         // Success-side summary (#150 forensics): we logged failures (decoded-to-0) but never successes,
         // so a strap log couldn't tell a banking strap from a broken one. Emit the per-session persistence
         // tally whenever anything actually landed — the win-rate signal a log previously lacked. Mirrors

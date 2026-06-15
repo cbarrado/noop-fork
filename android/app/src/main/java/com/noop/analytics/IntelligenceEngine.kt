@@ -314,6 +314,10 @@ object IntelligenceEngine {
         // Rest composite (0–100) per night → persisted as the sleep_performance metric series so the
         // dashboard Rest score reflects the new composite, not raw efficiency. Swift parity.
         val restRows = ArrayList<MetricSeriesRow>()
+        // Inactivity ships as a live buzz only (no daily sedentary metric). To add one later: read a
+        // full-day `dayGravity` window here (mirror dayHr/daySteps, [midnightLocal(day), +86400)), pass
+        // it to analyzeDay, run ActivityDetector.detectSedentaryBouts clipped to the local day, and
+        // upsert a MetricSeriesRow beside restRows below. ActivityDetector itself powers the live buzz.
 
         // User-corrected sleep windows for the COMPUTED source over the recompute window. They override
         // the detected sleep when scoring a day's sleep aggregates (so Rest + recovery honor the edit,

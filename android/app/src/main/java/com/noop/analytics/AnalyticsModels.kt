@@ -141,6 +141,20 @@ data class ExerciseSession(
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Inactivity detection output shapes (ActivityDetector.kt)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * A sedentary ("haven't moved from my seat") period from [ActivityDetector.detectSedentaryBouts].
+ * Times are wall-clock unix seconds; [durationS] mirrors [ExerciseSession.durationS]. APPROXIMATE.
+ */
+data class InactivityPeriod(
+    val start: Long,
+    val end: Long,
+    val durationS: Double,
+)
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Personal baselines (Baselines.swift)
 // ─────────────────────────────────────────────────────────────────────────────
 

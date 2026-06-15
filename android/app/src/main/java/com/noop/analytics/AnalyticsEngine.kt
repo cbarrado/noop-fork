@@ -258,6 +258,12 @@ object AnalyticsEngine {
             profile = profile,
         )
 
+        // Inactivity ships as a live wrist buzz only (see WhoopBleClient.maybeBuzzInactivity, which runs
+        // the detector over the recent offload window) — there is intentionally no daily sedentary
+        // metric here. To add one later: run ActivityDetector.detectSedentaryBouts over a FULL-day
+        // gravity read (a `dayGravity` param mirroring dayHr/daySteps), clip to the local day, and
+        // surface the totals on DayResult.
+
         // ── Steps (APPROXIMATE) ───────────────────────────────────────────────
         // step_motion_counter@57 is a CUMULATIVE u16 running counter. The daily total is the SUM of
         // positive consecutive deltas across the day's samples (already ts-ASC from the DAO). u16
