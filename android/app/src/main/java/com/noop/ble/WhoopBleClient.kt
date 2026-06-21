@@ -2650,18 +2650,17 @@ class WhoopBleClient(
                             _state.value = _state.value.copy(lastEvent = ev)
                         }
                         // Charging flag — wire observation: BATTERY_LEVEL u8 bit0 (4.0 @26 / 5.0 @30).
-                        // handleFrame also sees replayed HISTORICAL events during a backfill (old ts),
-                        // so gate exactly like the gestures below: live ungated, backfill only if fresh —
-                        // an old replayed charging=1 must not light the pill mid-sync.
+                        // Set UNGATED, matching Swift FrameRouter (the GET_BATTERY_LEVEL poll carries NO
+                        // charging bit — confirmed on 4.0 hardware — so events are the ONLY source). The old
+                        // 45s freshness gate dropped live charging events whose strap-clock ts had drifted,
+                        // and since battery events trigger a sync (backfilling=true) the gate fired almost
+                        // always → the charging bolt never lit. During an offload the historical battery
+                        // events replay in chronological order, so the LAST one processed reflects the most
+                        // recent banked state (current within the ~8-min battery cadence); any brief mid-sync
+                        // flicker self-corrects to that value, and `charging` is cleared on disconnect anyway.
                         if (ev.startsWith("BATTERY_LEVEL")) {
-                            val ts = (parsed.parsed["event_timestamp"] as? Int)?.toLong()
-                            val nowSec = System.currentTimeMillis() / 1000L
-                            val fresh = !backfilling || (ts != null && ts > 0 &&
-                                kotlin.math.abs(nowSec - ts) <= LIVE_GESTURE_WINDOW_SECONDS)
-                            if (fresh) {
-                                (parsed.parsed["battery_charging"] as? Int)?.let {
-                                    _state.value = _state.value.copy(charging = it != 0)
-                                }
+                            (parsed.parsed["battery_charging"] as? Int)?.let {
+                                _state.value = _state.value.copy(charging = it != 0)
                             }
                         }
                     } else {
