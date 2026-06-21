@@ -24,6 +24,10 @@ import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
 import com.noop.data.HrRow
+import com.noop.data.NapCandidate
+import com.noop.data.NapLabel
+import com.noop.data.NapStore
+import com.noop.data.NapThresholdSnapshot
 import com.noop.data.RrRow
 import com.noop.data.StreamBatch
 import com.noop.data.StreamPersistence
@@ -42,6 +46,10 @@ import com.noop.protocol.Whoop5Config
 import com.noop.protocol.extractStreams
 import com.noop.analytics.Baselines
 import com.noop.analytics.IntelligenceEngine
+import com.noop.analytics.NapConfig
+import com.noop.analytics.NapDetector
+import com.noop.analytics.NapPersonalizer
+import com.noop.analytics.NapResult
 import com.noop.analytics.SedentaryDetector
 import com.noop.analytics.StressOnsetDetector
 import com.noop.analytics.UserProfile
@@ -405,6 +413,11 @@ class WhoopBleClient(
         /** How far back the inactivity check reads gravity on each offload completion (4 h comfortably
          *  spans the threshold + re-nudge cadence and a separating Active break for bout continuity). */
         private const val INACTIVITY_LOOKBACK_S = 4 * 3600L
+        /** Overlap (seconds) reprocessed before the nap high-water mark so a nap straddling the previous
+         *  offload boundary is still caught; the stable-identity upsert dedups the re-detection. */
+        private const val NAP_SMOOTH_MARGIN_S = 120L
+        /** Hard bound on the nap-detection read window so a deep backlog can't load an unbounded slice. */
+        private const val NAP_MAX_WINDOW_S = 24 * 3600L
         /**
          * Idle watchdog: if no genuine offload frame arrives for this long mid-session, end the
          * session (the durable strap_trim cursor means the next session resumes where we left off).
@@ -1626,6 +1639,109 @@ class WhoopBleClient(
                 }
             } catch (t: Throwable) {
                 log("Inactivity: check failed (${t.message})")
+            }
+        }
+    }
+
+    /**
+     * Short-nap detection (#naps): the same read-only offload hook the inactivity check uses, run over the
+     * freshly-arrived gravity (+ HR) window. Pure [NapDetector] flags ultra-still nap candidates; [NapStore]
+     * persists each as a PENDING [NapCandidate] (JSON/prefs — NO Room) for the in-app review card. Fully
+     * additive + ISOLATED: it never feeds [SleepStager]/[IntelligenceEngine]'s sleep/recovery aggregates.
+     *
+     * Window: process `[highWater - margin, now]`, advancing the persisted high-water mark transactionally.
+     * First run / post-restore initializes the mark to `now` so restored history isn't replayed as fresh
+     * naps. Thresholds come from the personalized snapshot when one exists (NapPersonalizer), else the
+     * PROVISIONAL [NapConfig] defaults. Sparse 5/MG gravity returns Ineligible inside the detector, so this
+     * is a graceful no-op there. Best-effort.
+     */
+    private fun maybeDetectNaps() {
+        ioScope.launch {
+            try {
+                val store = NapStore.get(context)
+                val nowSec = System.currentTimeMillis() / 1000L
+                store.initHighWaterIfUnset(nowSec)
+                val highWater = store.highWater()
+
+                val from = maxOf(highWater - NAP_SMOOTH_MARGIN_S, nowSec - NAP_MAX_WINDOW_S)
+                val grav = repository.gravitySamples(deviceId, from, nowSec)
+                if (grav.isEmpty()) return@launch
+                val newMax = grav.maxOf { it.ts }
+                if (newMax <= highWater) return@launch // nothing new since the last fold
+
+                val hr = repository.hrSamples(deviceId, from, nowSec)
+                val snap = store.snapshot()
+                val config = napConfigFromSnapshot(snap)
+                val thresholdVersion = snap?.thresholdVersion ?: 0
+                val tz = java.util.TimeZone.getDefault().getOffset(nowSec * 1000L) / 1000L
+
+                val result = NapDetector.detectNapCandidates(grav, hr, tzOffsetSeconds = tz.toLong(), config = config)
+                if (result !is NapResult.Detected) return@launch
+
+                val detections = result.naps.map { w ->
+                    val center = w.start + (w.end - w.start) / 2
+                    NapCandidate(
+                        id = "$deviceId:$center",
+                        deviceId = deviceId,
+                        start = w.start, end = w.end,
+                        smoothedMeanG = w.features.smoothedMeanG,
+                        smoothedMinG = w.features.smoothedMinG,
+                        quietRunMinutes = w.features.quietRunMinutes,
+                        samplesPerMin = w.features.samplesPerMin,
+                        maxGapS = w.features.maxGapS,
+                        baselineHr = w.features.baselineHr,
+                        hrRatio = w.features.hrRatio,
+                        hrEvidence = w.features.hrEvidence.name,
+                        featureVersion = NapDetector.FEATURE_VERSION,
+                        detectorVersion = NapDetector.DETECTOR_VERSION,
+                        thresholdVersion = thresholdVersion,
+                        label = NapLabel.PENDING,
+                        createdAt = nowSec,
+                    )
+                }
+                store.recordOffload(detections, newMax = newMax)
+                if (detections.isNotEmpty()) log("Naps: surfaced ${detections.size} candidate(s) for review.")
+            } catch (t: Throwable) {
+                log("Naps: detection failed (${t.message})")
+            }
+        }
+    }
+
+    /** Map a persisted nap threshold snapshot to the detector's [NapConfig] (provisional when absent). */
+    private fun napConfigFromSnapshot(snap: NapThresholdSnapshot?): NapConfig =
+        snap?.let {
+            NapConfig(
+                quietSmoothedG = it.quietSmoothedG,
+                strongQuietSmoothedG = it.strongQuietSmoothedG,
+                hrDipMult = it.hrDipMult,
+                hrWeakMult = it.hrWeakMult,
+                minNapMinutes = it.minNapMinutes,
+            )
+        } ?: NapConfig()
+
+    /**
+     * Personalized-threshold learning (#naps, Phase C): re-derive the nap thresholds from THIS user's own
+     * confirmed/rejected labels via the pure [NapPersonalizer] and persist the snapshot when it moves off
+     * the provisionals — the next [maybeDetectNaps] reads it. Independent of new sensor data (labels change
+     * via the review card), so it runs on every offload completion. ISOLATED: it only ever trains on the
+     * user's nap labels and writes only [NapStore]'s own prefs — never the sleep/recovery aggregates.
+     */
+    private fun maybePersonalizeNaps() {
+        ioScope.launch {
+            try {
+                val store = NapStore.get(context)
+                val snap = store.snapshot()
+                val result = NapPersonalizer.personalize(
+                    labelled = store.trainingData(),
+                    base = napConfigFromSnapshot(snap),
+                    baseVersion = snap?.thresholdVersion ?: 0,
+                )
+                if (result.movedFromProvisional) {
+                    store.saveSnapshot(result.snapshot)
+                    log("Naps: thresholds personalized (v${result.snapshot.thresholdVersion}).")
+                }
+            } catch (t: Throwable) {
+                log("Naps: personalization failed (${t.message})")
             }
         }
     }
@@ -3611,6 +3727,8 @@ class WhoopBleClient(
             // L3 stress check-in (v5): same read-only hook — fire the StressOnsetDetector over the live
             // R-R buffer. Self-gates on the BiofeedbackPrefs master/auto toggles (inert when off).
             maybeNudgeStress()
+            maybeDetectNaps() // short-nap candidates → review card (#naps), same read-only offload hook
+            maybePersonalizeNaps() // re-derive nap thresholds from the user's confirm/reject labels
         }
         // Success-side summary (#150 forensics): we logged failures (decoded-to-0) but never successes,
         // so a strap log couldn't tell a banking strap from a broken one. Emit the per-session persistence

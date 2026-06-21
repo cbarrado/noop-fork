@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.BatteryStd
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.filled.PlayArrow
@@ -34,13 +35,16 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
@@ -48,6 +52,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.noop.analytics.HrZones
 import com.noop.ble.PuffinExperiment
+import com.noop.data.NapCandidate
+import com.noop.data.NapStore
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
@@ -106,6 +113,15 @@ fun AutomationsScreen(viewModel: AppViewModel) {
     // The engine also requires the global notification master (default OFF); surface that dependency so
     // enabling the reminder while master is off isn't silently inert.
     val notifMasterOn = NotifPrefs.getBool(ctx, NotifPrefs.MASTER, false)
+
+    // Naps to review (#naps): the offload hook (WhoopBleClient.maybeDetectNaps → NapDetector) surfaces
+    // short-nap candidates into NapStore; this card is the in-app review queue (NO push). The ViewModel
+    // is a plain state holder over the app-scoped NapStore singleton; actions run in a screen scope.
+    val napReview = remember { NapReviewViewModel(NapStore.get(ctx.applicationContext)) }
+    val pendingNaps by napReview.pending.collectAsStateWithLifecycle()
+    val recentNaps by napReview.recent.collectAsStateWithLifecycle()
+    val napScope = rememberCoroutineScope()
+    LaunchedEffect(Unit) { napReview.refresh() }
 
     ScreenScaffold(
         title = "Automations",
@@ -346,6 +362,19 @@ fun AutomationsScreen(viewModel: AppViewModel) {
                     }
                 }
             }
+        }
+
+        // Naps to review (#naps) — shown only once the offload hook has surfaced something, so the screen
+        // isn't cluttered before the feature has fired. No push: the user reviews at leisure.
+        if (pendingNaps.isNotEmpty() || recentNaps.isNotEmpty()) {
+            NapReviewSection(
+                pending = pendingNaps,
+                recent = recentNaps,
+                onConfirm = { id -> napScope.launch { napReview.confirm(id) } },
+                onReject = { id -> napScope.launch { napReview.reject(id) } },
+                onNotSure = { id -> napScope.launch { napReview.notSure(id) } },
+                onUndo = { id -> napScope.launch { napReview.undo(id) } },
+            )
         }
 
         // Illness early-warning (real + persisted; opt-OUT — the watch has always run on Android).
@@ -616,4 +645,123 @@ private fun StepButton(icon: ImageVector, contentDescription: String, enabled: B
             tint = if (enabled) Palette.accent else Palette.textTertiary,
         )
     }
+}
+
+// MARK: - Naps to review (#naps) — in-app review queue + recent list (no push)
+
+/**
+ * The "Naps to review" card. Each PENDING candidate offers Confirm / Not a nap / Not sure (the last is
+ * dismiss-without-training, PLAN Round 2 #7); a Recent-naps list shows confirmed naps with an Undo so a
+ * mistaken label can be corrected back to the queue. The label changes are the personalizer's training data.
+ */
+@Composable
+private fun NapReviewSection(
+    pending: List<NapCandidate>,
+    recent: List<NapCandidate>,
+    onConfirm: (String) -> Unit,
+    onReject: (String) -> Unit,
+    onNotSure: (String) -> Unit,
+    onUndo: (String) -> Unit,
+) {
+    NoopCard(padding = 20.dp, tint = Palette.accent) {
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Overline("Review")
+                    if (pending.isNotEmpty()) Overline("${pending.size} NEW", color = Palette.accent)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Bedtime, contentDescription = null, tint = Palette.accent)
+                    Spacer(Modifier.width(10.dp))
+                    Text("Naps to review", style = NoopType.title2, color = Palette.textPrimary)
+                }
+            }
+            Text(
+                "We spotted these short still stretches that look like naps. Confirm the ones that were " +
+                    "real so the detector learns your pattern — the more you label, the better it gets.",
+                style = NoopType.subhead, color = Palette.textSecondary,
+            )
+
+            if (pending.isEmpty()) {
+                Text("No naps waiting for review.", style = NoopType.footnote, color = Palette.textTertiary)
+            }
+            pending.forEachIndexed { i, c ->
+                if (i > 0) RowDivider()
+                NapPendingRow(c, onConfirm = onConfirm, onReject = onReject, onNotSure = onNotSure)
+            }
+
+            if (recent.isNotEmpty()) {
+                RowDivider()
+                Overline("Recent naps")
+                recent.take(5).forEach { c -> NapRecentRow(c, onUndo = onUndo) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NapPendingRow(
+    candidate: NapCandidate,
+    onConfirm: (String) -> Unit,
+    onReject: (String) -> Unit,
+    onNotSure: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                "Possible nap · ${candidate.durationMinutes.roundToInt()} min",
+                style = NoopType.body, color = Palette.textPrimary,
+            )
+            Text(
+                "${napTimeLabel(candidate.start)} · ${napEvidenceText(candidate)}",
+                style = NoopType.footnote, color = Palette.textTertiary,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            NapActionPill("Confirm", Palette.accent) { onConfirm(candidate.id) }
+            NapActionPill("Not a nap", Palette.textSecondary) { onReject(candidate.id) }
+            NapActionPill("Not sure", Palette.textTertiary) { onNotSure(candidate.id) }
+        }
+    }
+}
+
+@Composable
+private fun NapRecentRow(candidate: NapCandidate, onUndo: (String) -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            "Nap · ${candidate.durationMinutes.roundToInt()} min · ${napTimeLabel(candidate.start)}",
+            style = NoopType.footnote, color = Palette.textSecondary, modifier = Modifier.weight(1f),
+        )
+        NapActionPill("Undo", Palette.textTertiary) { onUndo(candidate.id) }
+    }
+}
+
+/** A compact text action pill mirroring the StepButton clickable-Box idiom. */
+@Composable
+private fun NapActionPill(label: String, tint: Color, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(Palette.surfaceInset)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, style = NoopType.footnote, color = tint)
+    }
+}
+
+/** Local HH:mm for a unix-seconds instant. */
+private fun napTimeLabel(epochSec: Long): String =
+    java.time.Instant.ofEpochSecond(epochSec)
+        .atZone(java.time.ZoneId.systemDefault())
+        .toLocalTime()
+        .truncatedTo(java.time.temporal.ChronoUnit.MINUTES)
+        .toString()
+
+/** A short human evidence tag for a candidate (stillness is always present; HR dip if measured). */
+private fun napEvidenceText(candidate: NapCandidate): String = when (candidate.hrEvidence) {
+    "PASS", "WEAK" -> "very still · heart-rate dip"
+    "CONTRADICTS" -> "very still (no clear HR dip)"
+    else -> "very still"
 }
